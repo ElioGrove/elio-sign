@@ -504,14 +504,30 @@ test("atomic PDF loading, renderToken staleness guard, single-tap dot, and expor
     // 4. Rapid goToPdfPage(2) then goToPdfPage(3): stale page 2 render must NOT draw over page 3
     docCtx.ops.length = 0;
     const nav2 = controller.goToPdfPage(2);
+    await Promise.resolve();
+    assert.equal(elements.get("signatureImportInput").disabled, true);
+    sigCanvas.dispatch("pointerdown", { pointerId: 5, pointerType: "touch", preventDefault() {} });
+    assert.equal(controller.state.drawing, false);
+    assert.equal(elements.get("downloadDocumentBtn").disabled, true);
     const nav3 = controller.goToPdfPage(3);
     await nav3;
+    assert.equal(elements.get("signatureImportInput").disabled, false);
     const drawCountAfterPage3 = docCtx.ops.filter((op) => op[0] === "drawImage").length;
     page2Resolve();
     await nav2;
     const drawCountAfterStalePage2 = docCtx.ops.filter((op) => op[0] === "drawImage").length;
     assert.equal(controller.state.pdfPage, 3);
     assert.equal(drawCountAfterStalePage2, drawCountAfterPage3, "stale page 2 render must not overwrite page 3");
+
+    const getPage = mockPdfDoc.getPage;
+    mockPdfDoc.getPage = async () => { throw new Error("Page unavailable"); };
+    await controller.goToPdfPage(1);
+    sigCanvas.dispatch("pointerdown", { pointerId: 6, pointerType: "touch", preventDefault() {} });
+    assert.equal(controller.state.drawing, false);
+    assert.equal(elements.get("signatureImportInput").disabled, true);
+    mockPdfDoc.getPage = getPage;
+    await controller.goToPdfPage(3);
+    assert.equal(elements.get("signatureImportInput").disabled, false);
 
     // 5. Corrupt image must NOT wipe current open PDF!
     const prevFileReader = global.FileReader;
@@ -537,6 +553,22 @@ test("atomic PDF loading, renderToken staleness guard, single-tap dot, and expor
       assert.equal(controller.state.mode, "pdf", "corrupt image must not wipe open PDF");
       assert.equal(elements.get("documentName").textContent, "good.pdf");
       assert.equal(elements.get("appNotice").classList.contains("hidden"), false);
+      let finishDecode;
+      global.FileReader = class {
+        readAsDataURL() { this.onload(); }
+      };
+      global.Image = class {
+        set src(value) {
+          this.width = this.height = 100;
+          finishDecode = () => this.onload();
+        }
+      };
+      const pendingImport = controller.importSignatureImage({ name: "ink.png", type: "image/png", size: 256 });
+      await controller.goToPdfPage(1);
+      await controller.goToPdfPage(3);
+      finishDecode();
+      await pendingImport;
+      assert.equal(controller.state.signatureImage, null, "navigating away invalidates a pending import");
     } finally {
       global.FileReader = prevFileReader;
       global.Image = prevImage;

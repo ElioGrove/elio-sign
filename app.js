@@ -498,6 +498,8 @@ function initSignatureApp() {
     pdfRedos: new Map(),
     renderTask: null,
     renderToken: 0,
+    pageReady: true,
+    importToken: 0,
     loadToken: 0,
     isExporting: false,
     pageDrawBox: null,
@@ -621,6 +623,11 @@ function initSignatureApp() {
     const token = ++state.renderToken;
     const activeDoc = state.pdfDoc;
     const targetPage = state.pdfPage;
+    state.pageReady = false;
+    state.importToken += 1;
+    docCtx.clearRect(0, 0, state.stageWidth, state.stageHeight);
+    clearSignatureCanvas();
+    updateButtons();
 
     if (state.renderTask) {
       try {
@@ -631,45 +638,31 @@ function initSignatureApp() {
       state.renderTask = null;
     }
 
-    let page;
+    let renderTask;
+    let renderCanvas;
     try {
-      page = await activeDoc.getPage(targetPage);
-    } catch (error) {
-      if (token === state.renderToken) {
-        console.error(error);
-        showNotice("PDF 页面渲染失败，请重试。");
-      }
-      return;
-    }
+      const page = await activeDoc.getPage(targetPage);
+      if (token !== state.renderToken || state.pdfDoc !== activeDoc) return;
 
-    if (token !== state.renderToken || state.pdfDoc !== activeDoc) return;
+      const baseViewport = page.getViewport({ scale: 1 });
+      setStageAspect(baseViewport.width, baseViewport.height);
+      const { width, height } = syncCanvasDimensions();
+      const pageBox = computePageDrawBox(width, height, baseViewport.width, baseViewport.height);
+      const scale = Math.min(width / baseViewport.width, height / baseViewport.height);
+      const viewport = page.getViewport({ scale: scale * state.ratio });
 
-    const baseViewport = page.getViewport({ scale: 1 });
-    setStageAspect(baseViewport.width, baseViewport.height);
-    const { width, height } = syncCanvasDimensions();
-    const pageBox = computePageDrawBox(width, height, baseViewport.width, baseViewport.height);
-    state.pageDrawBox = pageBox;
-
-    // Realign ink immediately with the new page aspect ratio before async rasterization finishes.
-    redrawSignature();
-
-    const scale = Math.min(width / baseViewport.width, height / baseViewport.height);
-    const viewport = page.getViewport({ scale: scale * state.ratio });
-
-    const renderCanvas = document.createElement("canvas");
-    renderCanvas.width = Math.max(1, Math.ceil(viewport.width));
-    renderCanvas.height = Math.max(1, Math.ceil(viewport.height));
-    const renderCtx = renderCanvas.getContext("2d");
-
-    const renderTask = page.render({ canvasContext: renderCtx, viewport });
-    state.renderTask = renderTask;
-
-    try {
+      renderCanvas = document.createElement("canvas");
+      renderCanvas.width = Math.max(1, Math.ceil(viewport.width));
+      renderCanvas.height = Math.max(1, Math.ceil(viewport.height));
+      renderTask = page.render({ canvasContext: renderCanvas.getContext("2d"), viewport });
+      state.renderTask = renderTask;
       await renderTask.promise;
       if (token !== state.renderToken || state.pdfDoc !== activeDoc) return;
       docCtx.setTransform(state.ratio, 0, 0, state.ratio, 0, 0);
       docCtx.clearRect(0, 0, width, height);
       docCtx.drawImage(renderCanvas, pageBox.x, pageBox.y, pageBox.width, pageBox.height);
+      state.pageDrawBox = pageBox;
+      state.pageReady = true;
       redrawSignature();
     } catch (error) {
       if (error?.name !== "RenderingCancelledException" && token === state.renderToken) {
@@ -680,8 +673,10 @@ function initSignatureApp() {
       if (state.renderTask === renderTask) {
         state.renderTask = null;
       }
-      renderCanvas.width = 0;
-      renderCanvas.height = 0;
+      if (renderCanvas) {
+        renderCanvas.width = 0;
+        renderCanvas.height = 0;
+      }
     }
   }
 
@@ -709,6 +704,7 @@ function initSignatureApp() {
   }
 
   function redrawSignature(options = {}) {
+    if (!state.pageReady) return;
     const { updateUi = true } = options;
     const pageBox = getActivePageDrawBox();
     signCtx.clearRect(0, 0, state.stageWidth, state.stageHeight);
@@ -736,7 +732,7 @@ function initSignatureApp() {
 
   function positionSignatureMoveHandle(hasInk = state.strokes.length > 0 || Boolean(state.signatureImage)) {
     const bounds = computeSignatureBounds(state.strokes, state.signatureImage, 0.01);
-    if (!hasInk || !bounds) {
+    if (!state.pageReady || !hasInk || !bounds) {
       signatureMoveHandle.classList.add("hidden");
       return;
     }
@@ -754,10 +750,12 @@ function initSignatureApp() {
     const hasVisibleInk = hasInk || hasActiveInk;
     const hasAnyInk = state.mode === "pdf" ? anyPdfPageHasInk() : hasInk;
 
-    undoBtn.disabled = !hasInk || state.isExporting;
-    redoBtn.disabled = state.redo.length === 0 || state.isExporting;
-    clearBtn.disabled = !hasInk || state.isExporting;
-    downloadSignatureBtn.disabled = !hasInk || state.isExporting;
+    const locked = state.isExporting || !state.pageReady;
+    signatureImportInput.disabled = locked;
+    undoBtn.disabled = !hasInk || locked;
+    redoBtn.disabled = state.redo.length === 0 || locked;
+    clearBtn.disabled = !hasInk || locked;
+    downloadSignatureBtn.disabled = !hasInk || locked;
 
     strokeStatus.textContent = hasVisibleInk ? "已签字" : "未签字";
     strokeStatus.classList.toggle("signed", hasVisibleInk);
@@ -768,7 +766,7 @@ function initSignatureApp() {
       downloadDocumentBtn.setAttribute("aria-busy", "true");
     } else {
       downloadDocumentBtn.textContent = state.mode === "pdf" ? "导出 PDF" : "导出签署稿";
-      downloadDocumentBtn.disabled = state.mode === "pdf" && !window.PDFLib;
+      downloadDocumentBtn.disabled = !state.pageReady || (state.mode === "pdf" && !window.PDFLib);
       downloadDocumentBtn.removeAttribute("aria-busy");
     }
 
@@ -780,6 +778,7 @@ function initSignatureApp() {
     if (state.mode === "pdf" && hasAnyInk && !hasInk && !hasActiveInk) {
       strokeStatus.textContent = "本页未签";
     }
+    if (!state.pageReady) strokeStatus.textContent = "页面未就绪";
     positionSignatureMoveHandle(hasInk);
   }
 
@@ -803,7 +802,8 @@ function initSignatureApp() {
   }
 
   async function importSignatureImage(file) {
-    if (!file) return;
+    if (!file || !state.pageReady || state.isExporting || state.drawing || state.movingSignatureBox) return;
+    const token = ++state.importToken;
     const validation = validateUploadFile(file, "signature");
     if (!validation.ok) {
       showNotice(validation.error);
@@ -813,8 +813,10 @@ function initSignatureApp() {
     clearNotice();
     try {
       const image = await decodeImageFile(file);
+      if (token !== state.importToken) return;
       placeSignatureImage(image);
     } catch (error) {
+      if (token !== state.importToken) return;
       console.error(error);
       showNotice(error?.message || "签名图片读取失败，请确认文件未损坏。");
     }
@@ -822,7 +824,8 @@ function initSignatureApp() {
 
   function beginStroke(event) {
     if (event.pointerType === "mouse" && event.button !== 0) return;
-    if (state.drawing || state.movingSignatureBox || state.isExporting) return;
+    if (state.drawing || state.movingSignatureBox || state.isExporting || !state.pageReady) return;
+    state.importToken += 1;
 
     event.preventDefault();
     const rect = signatureCanvas.getBoundingClientRect();
@@ -933,7 +936,8 @@ function initSignatureApp() {
 
   function beginMoveSignatureBox(event) {
     if (event.pointerType === "mouse" && event.button !== 0) return;
-    if (state.drawing || state.movingSignatureBox || state.isExporting) return;
+    if (state.drawing || state.movingSignatureBox || state.isExporting || !state.pageReady) return;
+    state.importToken += 1;
 
     event.preventDefault();
     event.stopPropagation();
@@ -1029,7 +1033,8 @@ function initSignatureApp() {
   }
 
   function clearSignature() {
-    if (state.isExporting) return;
+    if (state.isExporting || !state.pageReady) return;
+    state.importToken += 1;
     state.strokes = [];
     state.signatureImage = null;
     state.redo = [];
@@ -1038,7 +1043,8 @@ function initSignatureApp() {
   }
 
   function undo() {
-    if (state.isExporting) return;
+    if (state.isExporting || !state.pageReady) return;
+    state.importToken += 1;
     if (state.signatureImage && state.strokes.length === 0) {
       state.signatureImage = null;
       saveCurrentPageInk();
@@ -1054,7 +1060,8 @@ function initSignatureApp() {
   }
 
   function redo() {
-    if (state.isExporting) return;
+    if (state.isExporting || !state.pageReady) return;
+    state.importToken += 1;
     const stroke = state.redo.pop();
     if (stroke) {
       state.strokes.push(stroke);
@@ -1180,7 +1187,8 @@ function initSignatureApp() {
   }
 
   async function exportDocument() {
-    if (state.isExporting) return;
+    if (state.isExporting || !state.pageReady) return;
+    state.importToken += 1;
     clearNotice();
     state.isExporting = true;
     updateButtons();
@@ -1202,6 +1210,8 @@ function initSignatureApp() {
 
   function resetDocumentState(mode) {
     state.renderToken += 1;
+    state.importToken += 1;
+    state.pageReady = mode !== "pdf";
     if (state.renderTask) {
       try {
         state.renderTask.cancel();
@@ -1345,7 +1355,7 @@ function initSignatureApp() {
   }
 
   function loadDocument(file) {
-    if (!file) return;
+    if (!file || state.isExporting) return;
     const validation = validateUploadFile(file, "document");
     if (!validation.ok) {
       showNotice(validation.error);
@@ -1359,7 +1369,7 @@ function initSignatureApp() {
   }
 
   async function goToPdfPage(nextPage) {
-    if (state.mode !== "pdf" || state.isExporting) return;
+    if (state.mode !== "pdf" || state.isExporting || state.drawing || state.movingSignatureBox) return;
     if (nextPage < 1 || nextPage > state.pdfPageCount || nextPage === state.pdfPage) return;
 
     saveCurrentPageInk();
