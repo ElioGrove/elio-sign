@@ -2,6 +2,7 @@ const MAX_PDF_BYTES = 50 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_EXPORT_DIMENSION = 4096;
 const RESIZE_DEBOUNCE_MS = 120;
+const BLOB_REVOKE_DELAY_MS = 60000;
 const PDF_WORKER_SRC = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
 const IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif"];
 
@@ -349,6 +350,13 @@ function renderNormalizedSignatureToContext(ctx, targetBox, strokes, signatureIm
   }
 }
 
+function isEncryptedPdfError(error) {
+  if (!error) return false;
+  const name = String(error.name || "");
+  const message = String(error.message || "");
+  return name === "EncryptedPDFError" || name === "PasswordException" || /encrypted/i.test(message);
+}
+
 async function buildSignedPdfBytes({
   pdfBytes,
   pdfSignatures,
@@ -362,7 +370,15 @@ async function buildSignedPdfBytes({
   }
 
   const { PDFDocument, degrees } = PDFLibRef;
-  const pdfDoc = await PDFDocument.load(pdfBytes.slice(0));
+  let pdfDoc;
+  try {
+    pdfDoc = await PDFDocument.load(pdfBytes.slice(0));
+  } catch (error) {
+    if (isEncryptedPdfError(error)) {
+      throw new Error("暂不支持导出受加密或权限保护的 PDF 文件，请先解除 PDF 保护后再试。");
+    }
+    throw error;
+  }
   const pages = pdfDoc.getPages();
 
   for (let index = 0; index < pages.length; index += 1) {
@@ -508,6 +524,7 @@ function initSignatureApp() {
     signatureBoxDrag: null,
     noticeTimer: null,
     resizeTimer: null,
+    pendingResize: false,
   };
 
   function showNotice(message) {
@@ -522,6 +539,7 @@ function initSignatureApp() {
       appNotice.classList.add("hidden");
       state.noticeTimer = null;
     }, 6000);
+    state.noticeTimer?.unref?.();
   }
 
   function clearNotice() {
@@ -607,6 +625,13 @@ function initSignatureApp() {
     syncCanvasDimensions();
     drawDocument();
     redrawSignature();
+  }
+
+  function flushPendingResize() {
+    if (!state.pendingResize || state.drawing || state.movingSignatureBox) return;
+    state.pendingResize = false;
+    saveCurrentPageInk();
+    resizeCanvases();
   }
 
   function clearSignatureCanvas() {
@@ -932,6 +957,7 @@ function initSignatureApp() {
     state.currentStroke = null;
     state.lastPoint = null;
     redrawSignature();
+    flushPendingResize();
   }
 
   function beginMoveSignatureBox(event) {
@@ -946,6 +972,7 @@ function initSignatureApp() {
     const startBounds = computeSignatureBounds(state.strokes, state.signatureImage, 0);
     if (!startBounds) return;
 
+    state.redo = [];
     state.movingSignatureBox = true;
     state.signatureBoxDrag = {
       pointerId: event.pointerId,
@@ -956,7 +983,6 @@ function initSignatureApp() {
       boxY: state.signatureBox.y,
       startStrokes: cloneInk(state.strokes),
       startImage: cloneSignatureImage(state.signatureImage),
-      startRedo: cloneInk(state.redo),
       startBounds,
     };
 
@@ -981,14 +1007,6 @@ function initSignatureApp() {
     const dy = clamp(rawDy, -drag.startBounds.minY, 1 - drag.startBounds.maxY);
 
     state.strokes = drag.startStrokes.map((stroke) => ({
-      ...stroke,
-      points: stroke.points.map((point) => ({
-        ...point,
-        x: point.x + dx,
-        y: point.y + dy,
-      })),
-    }));
-    state.redo = drag.startRedo.map((stroke) => ({
       ...stroke,
       points: stroke.points.map((point) => ({
         ...point,
@@ -1030,10 +1048,11 @@ function initSignatureApp() {
       }
     }
     updateButtons();
+    flushPendingResize();
   }
 
   function clearSignature() {
-    if (state.isExporting || !state.pageReady) return;
+    if (state.isExporting || !state.pageReady || state.drawing || state.movingSignatureBox) return;
     state.importToken += 1;
     state.strokes = [];
     state.signatureImage = null;
@@ -1043,7 +1062,7 @@ function initSignatureApp() {
   }
 
   function undo() {
-    if (state.isExporting || !state.pageReady) return;
+    if (state.isExporting || !state.pageReady || state.drawing || state.movingSignatureBox) return;
     state.importToken += 1;
     if (state.signatureImage && state.strokes.length === 0) {
       state.signatureImage = null;
@@ -1060,7 +1079,7 @@ function initSignatureApp() {
   }
 
   function redo() {
-    if (state.isExporting || !state.pageReady) return;
+    if (state.isExporting || !state.pageReady || state.drawing || state.movingSignatureBox) return;
     state.importToken += 1;
     const stroke = state.redo.pop();
     if (stroke) {
@@ -1071,17 +1090,36 @@ function initSignatureApp() {
   }
 
   function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.download = filename;
-    link.href = URL.createObjectURL(blob);
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 3000);
+    link.href = url;
+    if (link.style) {
+      link.style.display = "none";
+    }
+    const parent = document.body;
+    if (parent && typeof parent.appendChild === "function") {
+      parent.appendChild(link);
+    }
+    try {
+      link.click();
+    } finally {
+      if (parent && typeof parent.removeChild === "function") {
+        parent.removeChild(link);
+      } else if (typeof link.remove === "function") {
+        link.remove();
+      }
+      const revokeTimer = setTimeout(() => URL.revokeObjectURL(url), BLOB_REVOKE_DELAY_MS);
+      revokeTimer?.unref?.();
+    }
   }
 
   async function exportSignature() {
+    if (state.isExporting || !state.pageReady || state.drawing || state.movingSignatureBox) return;
     const bounds = computeSignatureBounds(state.strokes, state.signatureImage, 0.03);
     if (!bounds) return;
 
+    let crop = null;
     try {
       clearNotice();
       const pageBox = getActivePageDrawBox();
@@ -1090,7 +1128,7 @@ function initSignatureApp() {
         (bounds.maxY - bounds.minY) * pageBox.height,
         state.ratio
       );
-      const crop = document.createElement("canvas");
+      crop = document.createElement("canvas");
       crop.width = Math.max(1, Math.round((bounds.maxX - bounds.minX) * pageBox.width * exportDpr));
       crop.height = Math.max(1, Math.round((bounds.maxY - bounds.minY) * pageBox.height * exportDpr));
       const cropCtx = crop.getContext("2d");
@@ -1106,44 +1144,54 @@ function initSignatureApp() {
     } catch (error) {
       console.error(error);
       showNotice(error?.message || "导出签名失败，请重试。");
+    } finally {
+      if (crop) {
+        crop.width = 0;
+        crop.height = 0;
+      }
     }
   }
 
   async function exportImageDocument() {
     const pageBox = getActivePageDrawBox();
     const output = document.createElement("canvas");
-    if (state.mode === "image" && state.documentImage) {
-      output.width = state.documentImage.naturalWidth || state.documentImage.width;
-      output.height = state.documentImage.naturalHeight || state.documentImage.height;
-    } else {
-      const exportScale = computeExportOverlayScale(pageBox.width, pageBox.height, state.ratio);
-      output.width = Math.max(1, Math.round(pageBox.width * exportScale));
-      output.height = Math.max(1, Math.round(pageBox.height * exportScale));
+    try {
+      if (state.mode === "image" && state.documentImage) {
+        output.width = state.documentImage.naturalWidth || state.documentImage.width;
+        output.height = state.documentImage.naturalHeight || state.documentImage.height;
+      } else {
+        const exportScale = computeExportOverlayScale(pageBox.width, pageBox.height, state.ratio);
+        output.width = Math.max(1, Math.round(pageBox.width * exportScale));
+        output.height = Math.max(1, Math.round(pageBox.height * exportScale));
+      }
+
+      const ctx = output.getContext("2d");
+      if (state.mode === "image" && state.documentImage) {
+        ctx.drawImage(state.documentImage, 0, 0, output.width, output.height);
+      } else {
+        ctx.fillStyle = "#fffdf8";
+        ctx.fillRect(0, 0, output.width, output.height);
+      }
+
+      const fallbackScale = output.width / Math.max(1, pageBox.width);
+      ctx.save();
+      ctx.rect(0, 0, output.width, output.height);
+      ctx.clip();
+      renderNormalizedSignatureToContext(
+        ctx,
+        { x: 0, y: 0, width: output.width, height: output.height },
+        state.strokes,
+        state.signatureImage,
+        { fallbackStrokeScale: fallbackScale }
+      );
+      ctx.restore();
+
+      const blob = await canvasToPngBlob(output);
+      downloadBlob(blob, state.documentFileName);
+    } finally {
+      output.width = 0;
+      output.height = 0;
     }
-
-    const ctx = output.getContext("2d");
-    if (state.mode === "image" && state.documentImage) {
-      ctx.drawImage(state.documentImage, 0, 0, output.width, output.height);
-    } else {
-      ctx.fillStyle = "#fffdf8";
-      ctx.fillRect(0, 0, output.width, output.height);
-    }
-
-    const fallbackScale = output.width / Math.max(1, pageBox.width);
-    ctx.save();
-    ctx.rect(0, 0, output.width, output.height);
-    ctx.clip();
-    renderNormalizedSignatureToContext(
-      ctx,
-      { x: 0, y: 0, width: output.width, height: output.height },
-      state.strokes,
-      state.signatureImage,
-      { fallbackStrokeScale: fallbackScale }
-    );
-    ctx.restore();
-
-    const blob = await canvasToPngBlob(output);
-    downloadBlob(blob, state.documentFileName);
   }
 
   async function exportPdfDocument() {
@@ -1187,8 +1235,9 @@ function initSignatureApp() {
   }
 
   async function exportDocument() {
-    if (state.isExporting || !state.pageReady) return;
+    if (state.isExporting || !state.pageReady || state.drawing || state.movingSignatureBox) return;
     state.importToken += 1;
+    state.loadToken += 1;
     clearNotice();
     state.isExporting = true;
     updateButtons();
@@ -1209,9 +1258,12 @@ function initSignatureApp() {
   }
 
   function resetDocumentState(mode) {
+    const activeStrokePointerId = state.hasPointerCapture ? state.activePointerId : null;
+    const activeMovePointerId = state.signatureBoxDrag ? state.signatureBoxDrag.pointerId : null;
     state.renderToken += 1;
     state.importToken += 1;
     state.pageReady = mode !== "pdf";
+    state.pendingResize = false;
     if (state.renderTask) {
       try {
         state.renderTask.cancel();
@@ -1229,6 +1281,20 @@ function initSignatureApp() {
     state.hasPointerCapture = false;
     state.movingSignatureBox = false;
     state.signatureBoxDrag = null;
+    if (activeStrokePointerId !== null && signatureCanvas.hasPointerCapture?.(activeStrokePointerId)) {
+      try {
+        signatureCanvas.releasePointerCapture(activeStrokePointerId);
+      } catch {
+        // Ignore release errors when capture is already lost.
+      }
+    }
+    if (activeMovePointerId !== null && signatureMoveHandle.hasPointerCapture?.(activeMovePointerId)) {
+      try {
+        signatureMoveHandle.releasePointerCapture(activeMovePointerId);
+      } catch {
+        // Ignore release errors when capture is already lost.
+      }
+    }
     state.strokes = [];
     state.redo = [];
     state.currentStroke = null;
@@ -1247,7 +1313,7 @@ function initSignatureApp() {
   }
 
   function resetWorkspace() {
-    if (state.isExporting) return;
+    if (state.isExporting || state.drawing || state.movingSignatureBox) return;
     state.loadToken += 1;
     clearNotice();
     resetDocumentState("blank");
@@ -1275,7 +1341,7 @@ function initSignatureApp() {
 
     try {
       const image = await decodeImageFile(file);
-      if (loadToken !== state.loadToken) return;
+      if (loadToken !== state.loadToken || state.isExporting) return;
 
       resetDocumentState("image");
       state.documentImage = image;
@@ -1285,7 +1351,7 @@ function initSignatureApp() {
       resizeCanvases();
     } catch (error) {
       console.error(error);
-      if (loadToken === state.loadToken) {
+      if (loadToken === state.loadToken && !state.isExporting) {
         showNotice(error?.message || "图片读取失败，当前文档已保留。");
       }
     }
@@ -1309,20 +1375,37 @@ function initSignatureApp() {
 
     try {
       const bytes = await file.arrayBuffer();
-      if (loadToken !== state.loadToken) return;
+      if (loadToken !== state.loadToken || state.isExporting) return;
 
       nextPdfDoc = await pdfjsLib.getDocument({ data: bytes.slice(0), isEvalSupported: false }).promise;
+      if (loadToken !== state.loadToken || state.isExporting) {
+        if (typeof nextPdfDoc?.destroy === "function") {
+          Promise.resolve(nextPdfDoc.destroy()).catch(() => {});
+        }
+        nextPdfDoc = null;
+        return;
+      }
       if (!nextPdfDoc || nextPdfDoc.numPages < 1) {
         throw new Error("该 PDF 文件不包含有效页面。");
       }
 
       const firstPage = await nextPdfDoc.getPage(1);
       const viewport = firstPage.getViewport({ scale: 1 });
+      let hasPdfEncryption = false;
+      if (typeof nextPdfDoc.getPermissions === "function") {
+        try {
+          const permissions = await nextPdfDoc.getPermissions();
+          hasPdfEncryption = Array.isArray(permissions);
+        } catch {
+          // Ignore permission lookup errors.
+        }
+      }
 
-      if (loadToken !== state.loadToken) {
+      if (loadToken !== state.loadToken || state.isExporting) {
         if (typeof nextPdfDoc.destroy === "function") {
           Promise.resolve(nextPdfDoc.destroy()).catch(() => {});
         }
+        nextPdfDoc = null;
         return;
       }
 
@@ -1337,18 +1420,20 @@ function initSignatureApp() {
 
       setStageAspect(viewport.width, viewport.height);
       resizeCanvases();
+      if (hasPdfEncryption) {
+        showNotice("该 PDF 包含加密或权限保护，导出签署后的 PDF 可能会失败，建议先解除保护后再签署。");
+      }
     } catch (error) {
       console.error(error);
       if (nextPdfDoc && typeof nextPdfDoc.destroy === "function") {
         Promise.resolve(nextPdfDoc.destroy()).catch(() => {});
       }
-      if (loadToken === state.loadToken) {
-        const message =
-          error?.name === "PasswordException"
-            ? "暂不支持加密或需要密码的 PDF 文件，当前文档已保留。"
-            : error?.message && error.message.includes("PDF")
-              ? error.message
-              : "PDF 解析失败，请确认文件未损坏，当前文档已保留。";
+      if (loadToken === state.loadToken && !state.isExporting) {
+        const message = isEncryptedPdfError(error)
+          ? "暂不支持加密或需要密码的 PDF 文件，当前文档已保留。"
+          : error?.message && error.message.includes("PDF")
+            ? error.message
+            : "PDF 解析失败，请确认文件未损坏，当前文档已保留。";
         showNotice(message);
       }
     }
@@ -1491,6 +1576,7 @@ function initSignatureApp() {
   signatureCanvas.addEventListener("lostpointercapture", endStroke);
 
   signatureMoveHandle.addEventListener("pointerdown", beginMoveSignatureBox);
+  signatureMoveHandle.addEventListener("lostpointercapture", endMoveSignatureBox);
   window.addEventListener("pointermove", moveSignatureBox);
   window.addEventListener("pointerup", endMoveSignatureBox);
   window.addEventListener("pointercancel", endMoveSignatureBox);
@@ -1502,6 +1588,10 @@ function initSignatureApp() {
     }
     state.resizeTimer = setTimeout(() => {
       state.resizeTimer = null;
+      if (state.drawing || state.movingSignatureBox) {
+        state.pendingResize = true;
+        return;
+      }
       saveCurrentPageInk();
       resizeCanvases();
     }, RESIZE_DEBOUNCE_MS);
@@ -1509,7 +1599,7 @@ function initSignatureApp() {
 
   resizeCanvases();
   updateButtons();
-  return { state, goToPdfPage, loadPdfDocument, loadImageDocument, importSignatureImage, exportDocument };
+  return { state, goToPdfPage, loadPdfDocument, loadImageDocument, importSignatureImage, exportDocument, exportSignature };
 }
 
 if (typeof document !== "undefined") {
@@ -1539,6 +1629,7 @@ if (typeof module !== "undefined" && module.exports) {
     computeExportOverlayScale,
     isPdfFile,
     isImageFile,
+    isEncryptedPdfError,
     validateUploadFile,
     strokeLine,
     renderNormalizedSignatureToContext,

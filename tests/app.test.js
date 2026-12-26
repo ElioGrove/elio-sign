@@ -630,3 +630,449 @@ test("atomic PDF loading, renderToken staleness guard, single-tap dot, and expor
     global.URL = prevUrl;
   }
 });
+
+test("buildSignedPdfBytes translates encrypted pdf-lib errors into localized Chinese", async () => {
+  const mockPDFLib = {
+    degrees: (deg) => deg,
+    PDFDocument: {
+      load: async () => {
+        const err = new Error(
+          "Input document to `PDFDocument.load` is encrypted. You can use `PDFDocument.load(..., { ignoreEncryption: true })` if you wish to load the document anyways."
+        );
+        err.name = "EncryptedPDFError";
+        throw err;
+      },
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      app.buildSignedPdfBytes({
+        pdfBytes: new Uint8Array([37, 80, 68, 70]).buffer,
+        pdfSignatures: new Map(),
+        pdfSignatureImages: new Map(),
+        PDFLibRef: mockPDFLib,
+        renderOverlayPngBytes: async () => null,
+      }),
+    (err) => {
+      assert.match(err.message, /加密|权限保护/);
+      assert.doesNotMatch(err.message, /PDFDocument\.load/);
+      return true;
+    }
+  );
+});
+
+test("pointer capture recovery, deferred resize, editing guards, redo clearing, async load vs export, encrypted PDF warning, and download/canvas cleanup", async () => {
+  const listeners = new Map();
+  const makeClassList = (initial = []) => {
+    const set = new Set(initial);
+    return {
+      add: (...cls) => cls.forEach((c) => set.add(c)),
+      remove: (...cls) => cls.forEach((c) => set.delete(c)),
+      toggle: (c, force) =>
+        force === undefined ? (set.has(c) ? set.delete(c) : set.add(c)) : force ? set.add(c) : set.delete(c),
+      contains: (c) => set.has(c),
+    };
+  };
+
+  const makeCtx = () => ({
+    setTransform: () => {},
+    clearRect: () => {},
+    drawImage: () => {},
+    beginPath: () => {},
+    arc: () => {},
+    fill: () => {},
+    moveTo: () => {},
+    quadraticCurveTo: () => {},
+    lineTo: () => {},
+    stroke: () => {},
+    save: () => {},
+    restore: () => {},
+    rect: () => {},
+    clip: () => {},
+    fillRect: () => {},
+  });
+
+  const makeEl = (id, extra = {}) => {
+    const elListeners = new Map();
+    const attrs = new Map();
+    const styles = new Map();
+    const capturedPointers = new Set();
+    const releasedPointers = [];
+    const el = {
+      id,
+      value: "",
+      disabled: false,
+      textContent: "",
+      width: 300,
+      height: 400,
+      capturedPointers,
+      releasedPointers,
+      classList: makeClassList(extra.classes),
+      style: {
+        setProperty: (k, v) => styles.set(k, v),
+        getPropertyValue: (k) => styles.get(k) || "",
+        removeProperty: (k) => styles.delete(k),
+      },
+      dataset: extra.dataset || {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: extra.getRectW ? extra.getRectW() : 300, height: 400 }),
+      addEventListener: (type, fn) => {
+        if (!elListeners.has(type)) elListeners.set(type, []);
+        elListeners.get(type).push(fn);
+      },
+      dispatch: (type, ev) => {
+        for (const fn of elListeners.get(type) || []) fn(ev);
+      },
+      setAttribute: (k, v) => attrs.set(k, v),
+      getAttribute: (k) => attrs.get(k),
+      removeAttribute: (k) => attrs.delete(k),
+      setPointerCapture: (pid) => capturedPointers.add(pid),
+      hasPointerCapture: (pid) => capturedPointers.has(pid),
+      releasePointerCapture: (pid) => {
+        capturedPointers.delete(pid);
+        releasedPointers.push(pid);
+      },
+      getContext: () => makeCtx(),
+      toBlob: (cb) => cb(extra.failBlob ? null : { arrayBuffer: async () => new Uint8Array([1, 2]).buffer }),
+      click: extra.onClick || (() => {}),
+    };
+    return el;
+  };
+
+  let stageRectWidth = 300;
+  const stageEl = makeEl("documentStage", { getRectW: () => stageRectWidth });
+  const elements = new Map([
+    ["documentCanvas", makeEl("documentCanvas")],
+    ["signatureCanvas", makeEl("signatureCanvas")],
+    ["documentInput", makeEl("documentInput")],
+    ["documentDropZone", makeEl("documentDropZone")],
+    ["signatureImportZone", makeEl("signatureImportZone")],
+    ["documentName", makeEl("documentName")],
+    ["inkColor", makeEl("inkColor")],
+    ["inkSize", makeEl("inkSize")],
+    ["undoBtn", makeEl("undoBtn")],
+    ["redoBtn", makeEl("redoBtn")],
+    ["clearBtn", makeEl("clearBtn")],
+    ["fitBtn", makeEl("fitBtn")],
+    ["downloadSignatureBtn", makeEl("downloadSignatureBtn")],
+    ["signatureImportInput", makeEl("signatureImportInput")],
+    ["downloadDocumentBtn", makeEl("downloadDocumentBtn")],
+    ["signatureMoveHandle", makeEl("signatureMoveHandle", { classes: ["hidden"] })],
+    ["strokeStatus", makeEl("strokeStatus")],
+    ["appNotice", makeEl("appNotice", { classes: ["hidden"] })],
+    ["pageControls", makeEl("pageControls", { classes: ["hidden"] })],
+    ["pageIndicator", makeEl("pageIndicator")],
+    ["prevPageBtn", makeEl("prevPageBtn")],
+    ["nextPageBtn", makeEl("nextPageBtn")],
+  ]);
+  elements.get("inkColor").value = "#101820";
+  elements.get("inkSize").value = "4";
+
+  const createdCanvases = [];
+  const bodyChildren = [];
+  const downloadEvents = [];
+  let failNextBlob = false;
+
+  const prevWindow = global.window;
+  const prevDocument = global.document;
+  const prevPdfjs = global.pdfjsLib;
+  const prevUrl = global.URL;
+
+  try {
+    let nextPdfGetDocResolver = null;
+    let encryptedPermissions = null;
+    let destroyedSlowDocs = 0;
+    let releasePdfExport = null;
+
+    const makeMockPdfDoc = (onDestroy) => ({
+      numPages: 1,
+      destroy: () => {
+        if (onDestroy) onDestroy();
+      },
+      getPermissions: async () => encryptedPermissions,
+      getPage: async () => ({
+        getViewport: ({ scale }) => ({ width: 595 * scale, height: 842 * scale }),
+        render: () => ({ cancel: () => {}, promise: Promise.resolve() }),
+      }),
+    });
+
+    global.pdfjsLib = {
+      GlobalWorkerOptions: {},
+      getDocument: () => ({
+        promise: nextPdfGetDocResolver
+          ? new Promise((resolve) => {
+              nextPdfGetDocResolver(resolve);
+            })
+          : Promise.resolve(makeMockPdfDoc()),
+      }),
+    };
+
+    global.window = {
+      devicePixelRatio: 1,
+      pdfjsLib: global.pdfjsLib,
+      PDFLib: {
+        degrees: (a) => a,
+        PDFDocument: {
+          load: async () => {
+            if (releasePdfExport) {
+              await new Promise((r) => {
+                const hook = releasePdfExport;
+                releasePdfExport = null;
+                hook(r);
+              });
+            }
+            return {
+              getPages: () => [],
+              save: async () => new Uint8Array([37, 80, 68, 70]),
+            };
+          },
+        },
+      },
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+    };
+
+    global.document = {
+      body: {
+        appendChild: (node) => bodyChildren.push(node),
+        removeChild: (node) => {
+          const idx = bodyChildren.indexOf(node);
+          if (idx >= 0) bodyChildren.splice(idx, 1);
+        },
+      },
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: (sel) => (sel === ".document-stage" ? stageEl : null),
+      querySelectorAll: () => [],
+      createElement: (tag) => {
+        if (tag === "a") {
+          const anchor = makeEl("anchor", {
+            onClick: () => {
+              downloadEvents.push({
+                attached: bodyChildren.includes(anchor),
+                download: anchor.download,
+                href: anchor.href,
+              });
+            },
+          });
+          return anchor;
+        }
+        const canvas = makeEl("canvas", { failBlob: failNextBlob });
+        failNextBlob = false;
+        createdCanvases.push(canvas);
+        return canvas;
+      },
+    };
+    global.URL = {
+      createObjectURL: () => "blob:mock-download",
+      revokeObjectURL: () => {},
+    };
+
+    const controller = app.initSignatureApp();
+    const sigCanvas = elements.get("signatureCanvas");
+    const moveHandle = elements.get("signatureMoveHandle");
+
+    // 1. Draw two strokes, undo one (so redo has 1 stroke), then drag moveHandle -> clears redo & guards editing actions
+    for (const [pid, x, y] of [
+      [1, 60, 100],
+      [2, 280, 350],
+    ]) {
+      sigCanvas.dispatch("pointerdown", { pointerId: pid, pointerType: "mouse", button: 0, clientX: x, clientY: y, preventDefault() {} });
+      sigCanvas.dispatch("pointerup", { pointerId: pid, type: "pointerup", preventDefault() {} });
+    }
+    elements.get("undoBtn").dispatch("click");
+    assert.equal(controller.state.strokes.length, 1);
+    assert.equal(controller.state.redo.length, 1);
+
+    moveHandle.dispatch("pointerdown", {
+      pointerId: 10,
+      pointerType: "mouse",
+      button: 0,
+      clientX: 60,
+      clientY: 100,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    assert.equal(controller.state.movingSignatureBox, true);
+    assert.equal(controller.state.redo.length, 0, "moving signature must clear redo stack");
+
+    // Editing/export/reset actions must be no-ops while movingSignatureBox is true
+    elements.get("clearBtn").dispatch("click");
+    elements.get("undoBtn").dispatch("click");
+    elements.get("fitBtn").dispatch("click");
+    await controller.exportSignature();
+    await controller.exportDocument();
+    assert.equal(controller.state.strokes.length, 1);
+    assert.equal(downloadEvents.length, 0);
+
+    // Resize during drag must be deferred until interaction ends
+    stageRectWidth = 500;
+    for (const fn of listeners.get("resize") || []) fn();
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(controller.state.movingSignatureBox, true);
+    assert.equal(controller.state.pendingResize, true);
+    assert.equal(controller.state.stageWidth, 300, "resize must be deferred while dragging");
+
+    // lostpointercapture on signatureMoveHandle must end drag and flush deferred resize
+    moveHandle.dispatch("lostpointercapture", { pointerId: 10 });
+    assert.equal(controller.state.movingSignatureBox, false);
+    assert.equal(controller.state.pendingResize, false);
+    assert.equal(controller.state.stageWidth, 500, "deferred resize must run once drag ends");
+
+    // 2. Editing/export/reset guards while drawing, plus deferred resize during drawing
+    sigCanvas.dispatch("pointerdown", { pointerId: 11, pointerType: "mouse", button: 0, clientX: 120, clientY: 150, preventDefault() {} });
+    assert.equal(controller.state.drawing, true);
+    elements.get("clearBtn").dispatch("click");
+    elements.get("undoBtn").dispatch("click");
+    elements.get("fitBtn").dispatch("click");
+    await controller.exportSignature();
+    await controller.exportDocument();
+    assert.equal(controller.state.drawing, true);
+    assert.equal(controller.state.strokes.length, 1);
+    assert.equal(downloadEvents.length, 0);
+
+    stageRectWidth = 420;
+    for (const fn of listeners.get("resize") || []) fn();
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(controller.state.pendingResize, true);
+    assert.equal(controller.state.stageWidth, 500);
+    sigCanvas.dispatch("pointerup", { pointerId: 11, type: "pointerup", preventDefault() {} });
+    assert.equal(controller.state.drawing, false);
+    assert.equal(controller.state.pendingResize, false);
+    assert.equal(controller.state.stageWidth, 420);
+
+    // 3. exportSignature and exportImageDocument attach/detach <a> on document.body and release canvases in finally
+    createdCanvases.length = 0;
+    downloadEvents.length = 0;
+    await controller.exportSignature();
+    assert.equal(downloadEvents.length, 1);
+    assert.equal(downloadEvents[0].attached, true);
+    assert.equal(downloadEvents[0].download, "signature.png");
+    assert.equal(bodyChildren.length, 0);
+    assert.equal(createdCanvases.length, 1);
+    assert.equal(createdCanvases[0].width, 0);
+    assert.equal(createdCanvases[0].height, 0);
+
+    createdCanvases.length = 0;
+    downloadEvents.length = 0;
+    await controller.exportDocument();
+    assert.equal(downloadEvents.length, 1);
+    assert.equal(downloadEvents[0].attached, true);
+    assert.equal(bodyChildren.length, 0);
+    assert.equal(createdCanvases.length, 1);
+    assert.equal(createdCanvases[0].width, 0);
+    assert.equal(createdCanvases[0].height, 0);
+
+    // Even when toBlob fails, offscreen canvas is still released
+    createdCanvases.length = 0;
+    failNextBlob = true;
+    await controller.exportSignature();
+    assert.equal(createdCanvases.length, 1);
+    assert.equal(createdCanvases[0].width, 0);
+    assert.equal(createdCanvases[0].height, 0);
+
+    // 4. Owner-password-only encrypted PDF shows early warning on load
+    encryptedPermissions = [4];
+    await controller.loadPdfDocument({
+      name: "protected.pdf",
+      type: "application/pdf",
+      size: 1024,
+      arrayBuffer: async () => new Uint8Array([37, 80, 68, 70]).buffer,
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(controller.state.mode, "pdf");
+    assert.equal(elements.get("appNotice").classList.contains("hidden"), false);
+    assert.match(elements.get("appNotice").textContent, /加密|权限保护/);
+    encryptedPermissions = null;
+
+    // 5. Async PDF load and async image load completing mid-export must be discarded without resetting state
+    let resolveSlowPdf;
+    nextPdfGetDocResolver = (resolve) => {
+      resolveSlowPdf = resolve;
+    };
+    const slowLoad = controller.loadPdfDocument({
+      name: "incoming.pdf",
+      type: "application/pdf",
+      size: 2048,
+      arrayBuffer: async () => new Uint8Array([37, 80, 68, 70]).buffer,
+    });
+    await Promise.resolve();
+
+    const prevFileReader = global.FileReader;
+    const prevImage = global.Image;
+    let finishSlowImage;
+    let slowImageLoad;
+    try {
+      global.FileReader = class {
+        readAsDataURL() {
+          this.result = "data:image/png;base64,img";
+          this.onload();
+        }
+      };
+      global.Image = class {
+        set src(_v) {
+          this.naturalWidth = 200;
+          this.naturalHeight = 100;
+          finishSlowImage = () => this.onload();
+        }
+      };
+      slowImageLoad = controller.loadImageDocument({
+        name: "incoming.png",
+        type: "image/png",
+        size: 512,
+      });
+
+      let finishExport;
+      releasePdfExport = (resolve) => {
+        finishExport = resolve;
+      };
+      const exportPromise = controller.exportDocument();
+      assert.equal(controller.state.isExporting, true);
+
+      // exportSignature must be ignored while isExporting is true
+      downloadEvents.length = 0;
+      await controller.exportSignature();
+      assert.equal(downloadEvents.length, 0);
+
+      resolveSlowPdf(
+        makeMockPdfDoc(() => {
+          destroyedSlowDocs += 1;
+        })
+      );
+      await slowLoad;
+      finishSlowImage();
+      await slowImageLoad;
+      assert.equal(destroyedSlowDocs, 1, "stale PDF load discarded mid-export must be destroyed");
+      assert.equal(controller.state.mode, "pdf");
+      assert.equal(elements.get("documentName").textContent, "protected.pdf");
+
+      finishExport();
+      await exportPromise;
+      assert.equal(controller.state.isExporting, false);
+      assert.equal(elements.get("documentName").textContent, "protected.pdf");
+    } finally {
+      global.FileReader = prevFileReader;
+      global.Image = prevImage;
+    }
+
+    // 6. resetDocumentState releases active pointer capture when interrupted by a load
+    nextPdfGetDocResolver = null;
+    sigCanvas.dispatch("pointerdown", { pointerId: 21, pointerType: "mouse", button: 0, clientX: 80, clientY: 90, preventDefault() {} });
+    assert.equal(sigCanvas.hasPointerCapture(21), true);
+    await controller.loadPdfDocument({
+      name: "fresh.pdf",
+      type: "application/pdf",
+      size: 1024,
+      arrayBuffer: async () => new Uint8Array([37, 80, 68, 70]).buffer,
+    });
+    assert.equal(sigCanvas.hasPointerCapture(21), false);
+    assert.ok(sigCanvas.releasedPointers.includes(21));
+    await new Promise((r) => setTimeout(r, 0));
+  } finally {
+    global.window = prevWindow;
+    global.document = prevDocument;
+    global.pdfjsLib = prevPdfjs;
+    global.URL = prevUrl;
+  }
+});
