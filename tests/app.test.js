@@ -3,9 +3,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const app = require("../app.js");
+const app = require("../public/app.js");
 
 const ROOT_DIR = path.resolve(__dirname, "..");
+const PUBLIC_DIR = path.join(ROOT_DIR, "public");
 
 function mapOverlayVisualPointToUnrotatedPdf(u, v, placement) {
   const rad = (placement.rotateDegrees * Math.PI) / 180;
@@ -36,8 +37,8 @@ function unrotatedPdfToViewerVisualNormalized(pdfX, pdfY, pageWidth, pageHeight,
   return { u: 1 - ry / pageHeight, v: 1 - rx / pageWidth };
 }
 
-test("security headers and CDN script pinning", () => {
-  const headers = fs.readFileSync(path.join(ROOT_DIR, "_headers"), "utf8");
+test("security headers, strict CSP, verified SRI hashes, and public/ layout", () => {
+  const headers = fs.readFileSync(path.join(PUBLIC_DIR, "_headers"), "utf8");
   assert.match(headers, /X-Content-Type-Options:\s*nosniff/);
   assert.match(headers, /X-Frame-Options:\s*DENY/);
   assert.match(headers, /Referrer-Policy:\s*strict-origin-when-cross-origin/);
@@ -46,19 +47,42 @@ test("security headers and CDN script pinning", () => {
   assert.match(headers, /script-src 'self' https:\/\/cdnjs\.cloudflare\.com/);
   assert.match(headers, /worker-src 'self' blob: https:\/\/cdnjs\.cloudflare\.com/);
   assert.match(headers, /img-src 'self' data: blob:/);
-  assert.match(headers, /style-src 'self' 'unsafe-inline'/);
+  assert.match(headers, /style-src 'self';/);
+  assert.doesNotMatch(headers, /unsafe-inline/i, "CSP must not allow unsafe-inline");
   assert.match(headers, /connect-src 'self' https:\/\/cdnjs\.cloudflare\.com blob: data:/);
 
-  const html = fs.readFileSync(path.join(ROOT_DIR, "index.html"), "utf8");
+  const html = fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8");
   assert.match(
     html,
-    /<script src="https:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/pdf\.js\/3\.11\.174\/pdf\.min\.js" crossorigin="anonymous"/
+    /<script src="https:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/pdf\.js\/3\.11\.174\/pdf\.min\.js" integrity="sha384-\/1qUCSGwTur9vjf\/z9lmu\/eCUYbpOTgSjmpbMQZ1\/CtX2v\/WcAIKqRv\+U1DUCG6e" crossorigin="anonymous" referrerpolicy="no-referrer"><\/script>/
   );
   assert.match(
     html,
-    /<script src="https:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/pdf-lib\/1\.17\.1\/pdf-lib\.min\.js" crossorigin="anonymous"/
+    /<script src="https:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/pdf-lib\/1\.17\.1\/pdf-lib\.min\.js" integrity="sha384-weMABwrltA6jWR8DDe9Jp5blk\+tZQh7ugpCsF3JwSA53WZM9\/14PjS5LAJNHNjAI" crossorigin="anonymous" referrerpolicy="no-referrer"><\/script>/
   );
-  assert.doesNotMatch(html, /integrity=/i, "must not fabricate offline SRI hashes");
+  assert.doesNotMatch(html, /\sstyle=/i, "index.html must not contain inline style attributes");
+  assert.doesNotMatch(html, /<style\b/i, "index.html must not contain inline style elements");
+
+  const appSource = fs.readFileSync(path.join(PUBLIC_DIR, "app.js"), "utf8");
+  assert.match(appSource, /isEvalSupported:\s*false/);
+  assert.doesNotMatch(appSource, /setAttribute\(\s*["']style["']/i, "app.js must not set inline style attributes");
+  assert.doesNotMatch(appSource, /\.cssText\s*=/i, "app.js must not assign style.cssText");
+
+  const notFoundHtml = fs.readFileSync(path.join(PUBLIC_DIR, "404.html"), "utf8");
+  assert.match(notFoundHtml, /<meta name="robots" content="noindex"\s*\/?>/i);
+  assert.match(notFoundHtml, /href="\/styles\.css"/);
+  assert.match(notFoundHtml, /href="\/favicon\.svg"/);
+  assert.match(notFoundHtml, /href="\/"/);
+  assert.doesNotMatch(notFoundHtml, /\sstyle=/i, "404.html must not contain inline style attributes");
+  assert.doesNotMatch(notFoundHtml, /<style\b/i, "404.html must not contain inline style elements");
+
+  for (const filename of ["index.html", "404.html", "app.js", "styles.css", "_headers", "favicon.png", "favicon.svg"]) {
+    assert.equal(fs.existsSync(path.join(PUBLIC_DIR, filename)), true, `public/${filename} must exist`);
+  }
+  assert.equal(fs.existsSync(path.join(PUBLIC_DIR, "README.md")), false, "README.md must stay out of public/");
+  assert.equal(fs.existsSync(path.join(PUBLIC_DIR, "tests")), false, "tests/ must stay out of public/");
+  assert.equal(fs.existsSync(path.join(ROOT_DIR, "README.md")), true, "README.md must remain at repo root");
+  assert.equal(fs.existsSync(path.join(ROOT_DIR, "tests", "app.test.js")), true, "tests/ must remain at repo root");
 });
 
 test("computePageDrawBox scales cleanly on narrow mobile and landscape stages", () => {
